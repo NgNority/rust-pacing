@@ -1606,10 +1606,12 @@ namespace Carbon.Plugins
                 }
 
                 var fontSize = scale.Box >= 110 ? 12 : scale.Box >= 90 ? 11 : 10;
-                var footerHeight = scale.Box >= 90 ? 18 : scale.Box >= 50 ? 16 : 10;
+                var footerHeight = scale.Box >= 90 ? 18 : scale.Box >= 50 ? 16 : 12;
                 var nameHeight = scale.ShowsNames ? fontSize * 2 + 6 : 0;
-                var icon = TreeScale.Even(scale.Box - footerHeight - nameHeight - 6);
-                AddIcon(ui, name, view.ItemId, "0.5 1", "0.5 1", $"-{icon / 2} -{icon + 4}", $"{icon / 2} -4");
+                // Text that is taller than its area disappears, so on the smallest boxes the price overlaps the icon instead.
+                var icon = TreeScale.Even(scale.Box < 50 ? scale.Box - 8 : scale.Box - footerHeight - nameHeight - 6);
+                var iconTop = scale.Box < 50 ? 2 : 4;
+                AddIcon(ui, name, view.ItemId, "0.5 1", "0.5 1", $"-{icon / 2} -{icon + iconTop}", $"{icon / 2} -{iconTop}");
                 if (isLocked)
                 {
                     var size = Math.Max(8, TreeScale.Even(scale.Box * 0.2f));
@@ -1630,7 +1632,7 @@ namespace Carbon.Plugins
                     AddText(ui, name, view.Footer, scale.Box >= 50 ? 12 : 9, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", "0 0", $"0 {footerHeight}");
                     return;
                 }
-                AddIcon(ui, name, view.CurrencyItemId, "0.5 0", "0.5 0", $"-18 4", $"-4 18");
+                AddIcon(ui, name, view.CurrencyItemId, "0.5 0", "0.5 0", "-18 4", "-4 18");
                 AddText(ui, name, view.Footer, fontSize + 2, White, TextAnchor.MiddleLeft, Bold, "0.5 0", "1 0", "2 2", $"0 {footerHeight + 2}");
             }
 
