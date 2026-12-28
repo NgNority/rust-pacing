@@ -12,7 +12,7 @@ using EraRestriction = Rust.EraRestriction;
 
 namespace Carbon.Plugins
 {
-    [Info("Custom Tech Tree", "Nority", "0.1.0")]
+    [Info("Custom Tech Tree", "Nority", "0.2.0")]
     [Description("Replaces the workbench tech tree window with one that uses, and shows, configurable prices.")]
     public class CustomTechTree : CarbonPlugin
     {
@@ -32,6 +32,21 @@ namespace Carbon.Plugins
 
         private const string UpgradeLootPanel = "workbench_upgrades";
         private const float SessionCheckSeconds = 0.5f;
+        private const double ZoomPauseSeconds = 0.2;
+
+        private const string SoundOpen = "open";
+        private const string SoundClose = "close";
+        private const string SoundUnlock = "unlock";
+        private const string SoundPrototypeFailed = "prototype failed";
+
+        // The vanilla window's own open and close sounds exist only on the client, so these are the nearest effects.
+        private static readonly Dictionary<string, string> DefaultSounds = new Dictionary<string, string>
+        {
+            [SoundOpen] = "assets/bundled/prefabs/fx/notice/loot.start.fx.prefab",
+            [SoundClose] = "assets/bundled/prefabs/fx/notice/loot.drag.dropsuccess.fx.prefab",
+            [SoundUnlock] = "assets/bundled/prefabs/fx/item_unlock.prefab",
+            [SoundPrototypeFailed] = "assets/bundled/prefabs/fx/build/repair_failed.prefab"
+        };
 
         #endregion
 
@@ -43,6 +58,8 @@ namespace Carbon.Plugins
             public Workbench Bench;
             public TechTreeData Tree;
             public int SelectedNode = -1;
+            public int Zoom;
+            public DateTime NextZoom;
             public string Message;
             public bool MessageIsError;
 
@@ -58,6 +75,8 @@ namespace Carbon.Plugins
         private readonly Dictionary<TechTreeData, string> _treeKeys = new Dictionary<TechTreeData, string>();
         private readonly Dictionary<TechTreeData, TreeLayout> _layouts = new Dictionary<TechTreeData, TreeLayout>();
         private readonly HashSet<ulong> _allowVanillaLoot = new HashSet<ulong>();
+        private readonly Dictionary<ulong, int> _lastZoom = new Dictionary<ulong, int>();
+        private readonly Dictionary<ulong, BasePlayer> _probes = new Dictionary<ulong, BasePlayer>();
 
         private Configuration _config;
         private bool _configUnreadable;
@@ -79,6 +98,9 @@ namespace Carbon.Plugins
 
             [JsonProperty("Hidden items (item short names)")]
             public List<string> HiddenItems = new List<string>();
+
+            [JsonProperty("Sounds (effect prefab path, empty for none)")]
+            public Dictionary<string, string> Sounds = new Dictionary<string, string>();
         }
 
         protected override void LoadDefaultConfig()
@@ -118,11 +140,18 @@ namespace Carbon.Plugins
             if (config.DefaultPrices == null) config.DefaultPrices = new Dictionary<string, int>();
             if (config.PriceOverrides == null) config.PriceOverrides = new Dictionary<string, int>();
             if (config.HiddenItems == null) config.HiddenItems = new List<string>();
+            if (config.Sounds == null) config.Sounds = new Dictionary<string, string>();
 
             foreach (var key in new[] { TreeWorkbench1, TreeWorkbench2, TreeWorkbench3, TreeEngineering })
             {
                 if (config.DefaultPrices.ContainsKey(key)) continue;
                 config.DefaultPrices[key] = 2;
+                changed = true;
+            }
+            foreach (var pair in DefaultSounds)
+            {
+                if (config.Sounds.ContainsKey(pair.Key)) continue;
+                config.Sounds[pair.Key] = pair.Value;
                 changed = true;
             }
             return changed;
@@ -140,6 +169,11 @@ namespace Carbon.Plugins
                 if (pair.Value < 0)
                     PrintWarning($"Config: the price for \"{pair.Key}\" is below 0, so it is treated as 0.");
             }
+            foreach (var pair in _config.Sounds)
+            {
+                if (!string.IsNullOrEmpty(pair.Value) && !EffectExists(pair.Value))
+                    PrintWarning($"Config: this version of the game has no effect \"{pair.Value}\", so the \"{pair.Key}\" sound is silent.");
+            }
         }
 
         #endregion
@@ -150,31 +184,25 @@ namespace Carbon.Plugins
         {
             lang.RegisterMessages(new Dictionary<string, string>
             {
-                ["Title.workbench1"] = "WORKBENCH LEVEL 1",
-                ["Title.workbench2"] = "WORKBENCH LEVEL 2",
-                ["Title.workbench3"] = "WORKBENCH LEVEL 3",
-                ["Title.engineering"] = "ENGINEERING WORKBENCH",
-                ["Start"] = "START",
+                ["Tab.workbench1"] = "LEVEL 1",
+                ["Tab.workbench2"] = "LEVEL 2",
+                ["Tab.workbench3"] = "LEVEL 3",
+                ["Tab.engineering"] = "ENGINEERING",
                 ["Close"] = "CLOSE",
                 ["Upgrades"] = "UPGRADES",
-                ["YouHave"] = "You have {0}",
+                ["Zoom"] = "ZOOM",
                 ["Unlocked"] = "UNLOCKED",
                 ["NeedsDlc"] = "NOT OWNED",
-                ["PriceWithTotal"] = "{0}  ({1} total)",
-                ["SelectHint"] = "Select an item to see what it costs.",
-                ["StateUnlocked"] = "Unlocked",
-                ["StateAvailable"] = "Available",
-                ["StateLocked"] = "Locked: needs {0} other item(s) first",
-                ["StateNeedsDlc"] = "Needs a DLC or skin that you do not own",
-                ["ItemPrice"] = "This item: {0}",
-                ["Total"] = "Total: {0}",
-                ["AlsoUnlocks"] = "Also unlocks:",
+                ["NeedsDlcHint"] = "Needs a DLC or skin that you do not own.",
+                ["SingleCost"] = "SINGLE COST",
+                ["UnlockButton"] = "UNLOCK",
+                ["UnlockPathButton"] = "UNLOCK PATH",
+                ["CantAfford"] = "CAN'T AFFORD",
+                ["NeedMore"] = "You need {0} more.",
+                ["PathTitle"] = "UNLOCKS {0} ITEMS",
                 ["AndMore"] = "and {0} more",
-                ["Unlock"] = "UNLOCK FOR {0}",
-                ["UnlockPath"] = "UNLOCK ALL {0} FOR {1}",
-                ["NotEnough"] = "YOU NEED {0} MORE",
                 ["Salvage"] = "Salvage: {0}% chance to keep each blueprint",
-                ["Prototype"] = "PROTOTYPE FOR {0} ({1}% CHANCE)",
+                ["PrototypeButton"] = "PROTOTYPE {0}%",
                 ["PrototypeHint"] = "Skips the items before it. If it fails, the blueprints are lost.",
                 ["Done"] = "Unlocked for {0}.",
                 ["DoneSaved"] = "Unlocked for {0}. Salvage kept {1}.",
@@ -209,6 +237,11 @@ namespace Carbon.Plugins
         {
             foreach (var session in _sessions.Values.ToList()) CloseSession(session);
             _sessionTimer?.Destroy();
+            foreach (var player in _probes.Values)
+            {
+                if (player.IsConnected) CuiHelper.DestroyUi(player, TreeUi.Probe);
+            }
+            _probes.Clear();
             RestoreLegacyInteraction();
         }
 
@@ -311,7 +344,11 @@ namespace Carbon.Plugins
 
         private void OnPlayerSleep(BasePlayer player) => CloseSession(player);
 
-        private void OnPlayerDisconnected(BasePlayer player, string reason) => CloseSession(player);
+        private void OnPlayerDisconnected(BasePlayer player, string reason)
+        {
+            CloseSession(player);
+            if (player != null) _probes.Remove(player.userID);
+        }
 
         #endregion
 
@@ -349,6 +386,21 @@ namespace Carbon.Plugins
             Refresh(session);
         }
 
+        [ConsoleCommand("ctt.zoom")]
+        private void CommandZoom(ConsoleSystem.Arg arg)
+        {
+            var session = GetLiveSession(arg.Player());
+            if (session == null || DateTime.UtcNow < session.NextZoom) return;
+
+            var zoom = Mathf.Clamp(session.Zoom + Math.Sign(arg.GetInt(0)), 0, TreeScale.Count - 1);
+            if (zoom == session.Zoom) return;
+
+            session.Zoom = zoom;
+            session.NextZoom = DateTime.UtcNow.AddSeconds(ZoomPauseSeconds);
+            _lastZoom[session.Player.userID] = zoom;
+            DrawTree(session);
+        }
+
         [ConsoleCommand("ctt.unlock")]
         private void CommandUnlock(ConsoleSystem.Arg arg) => HandleConfirm(arg, false);
 
@@ -383,6 +435,33 @@ namespace Carbon.Plugins
             var player = arg.Player();
             if (player != null && !player.IsAdmin) return;
             arg.ReplyWith(DumpTrees());
+        }
+
+        // Shows a small test panel inside the client's own tech tree window. If it appears there and can be clicked, our tree
+        // can move into that window, which would give it the vanilla Escape key, sounds and background.
+        [ConsoleCommand("ctt.probe")]
+        private void CommandProbe(ConsoleSystem.Arg arg)
+        {
+            var player = arg.Player();
+            if (player == null || !player.IsAdmin) return;
+
+            if (arg.GetInt(0) == 1)
+            {
+                player.ChatMessage("Custom Tech Tree test: the click arrived.");
+                return;
+            }
+            if (_probes.Remove(player.userID))
+            {
+                CuiHelper.DestroyUi(player, TreeUi.Probe);
+                arg.ReplyWith("The test panel is off.");
+                return;
+            }
+
+            _probes[player.userID] = player;
+            var ui = new CuiElementContainer();
+            TreeUi.AddProbe(ui);
+            CuiHelper.AddUi(player, ui);
+            arg.ReplyWith("The test panel is on. Open a vanilla tech tree, such as Workbench 2, and look for a green box. Run ctt.probe again to remove it.");
         }
 
         #endregion
@@ -530,6 +609,7 @@ namespace Carbon.Plugins
                 SetMessage(session, true, "UnlockFailed");
                 return;
             }
+            PlaySound(player, SoundUnlock);
 
             if (saved > 0) SetMessage(session, false, "DoneSaved", charged, saved);
             else SetMessage(session, false, "Done", charged);
@@ -574,6 +654,7 @@ namespace Carbon.Plugins
             if (failed)
             {
                 SetMessage(session, true, "PrototypeFailed", charged);
+                PlaySound(player, SoundPrototypeFailed);
                 return;
             }
 
@@ -582,6 +663,7 @@ namespace Carbon.Plugins
                 SetMessage(session, true, "UnlockFailed");
                 return;
             }
+            PlaySound(player, SoundUnlock);
 
             if (saved > 0) SetMessage(session, false, "DoneSaved", charged, saved);
             else SetMessage(session, false, "Done", charged);
@@ -654,11 +736,14 @@ namespace Carbon.Plugins
             var tree = bench.GetTechTrees().FirstOrDefault(t => EnabledTrees.Contains(GetTreeKey(bench, t)));
             if (tree == null || !IsUsable(player, bench)) return;
 
-            var session = new Session { Player = player, Bench = bench, Tree = tree };
+            int zoom;
+            if (!_lastZoom.TryGetValue(player.userID, out zoom)) zoom = TreeScale.Default;
+            var session = new Session { Player = player, Bench = bench, Tree = tree, Zoom = zoom };
             _sessions[player.userID] = session;
             if (_sessionTimer == null) _sessionTimer = timer.Every(SessionCheckSeconds, CheckSessions);
 
             Draw(session);
+            PlaySound(player, SoundOpen);
         }
 
         private bool IsOpen(Session session)
@@ -694,10 +779,29 @@ namespace Carbon.Plugins
         private void CloseSession(Session session)
         {
             _sessions.Remove(session.Player.userID);
-            if (session.Player.IsConnected) CuiHelper.DestroyUi(session.Player, TreeUi.Root);
+            if (session.Player.IsConnected)
+            {
+                CuiHelper.DestroyUi(session.Player, TreeUi.Root);
+                PlaySound(session.Player, SoundClose);
+            }
             if (_sessions.Count > 0 || _sessionTimer == null) return;
             _sessionTimer.Destroy();
             _sessionTimer = null;
+        }
+
+        #endregion
+
+        #region Sounds
+
+        private static bool EffectExists(string path) => !string.IsNullOrEmpty(path) && StringPool.toNumber.ContainsKey(path);
+
+        // Only this player hears it.
+        private void PlaySound(BasePlayer player, string sound)
+        {
+            string path;
+            if (!_config.Sounds.TryGetValue(sound, out path) || !EffectExists(path)) return;
+            if (player.net == null || player.net.connection == null) return;
+            EffectNetwork.Send(new Effect(path, player, 0, Vector3.zero, Vector3.forward), player.net.connection);
         }
 
         #endregion
@@ -706,39 +810,55 @@ namespace Carbon.Plugins
 
         private void Draw(Session session)
         {
-            var layout = GetLayout(session.Tree);
-            var plan = PlanRoutes(session.Player, session.Bench, session.Tree);
             var player = session.Player;
+            var plan = PlanRoutes(player, session.Bench, session.Tree);
 
             var ui = new CuiElementContainer();
-            TreeUi.AddFrame(ui, layout, Msg(player, "Title." + GetTreeKey(session.Bench, session.Tree)), Msg(player, "Close"),
+            TreeUi.AddFrame(ui, Msg(player, "Tab." + GetTreeKey(session.Bench, session.Tree)), Msg(player, "Zoom"),
                 HasUpgradeSlots(session.Bench) ? Msg(player, "Upgrades") : null);
-            TreeUi.AddLines(ui, layout);
+            AddTree(ui, session, plan);
+            TreeUi.AddDetails(ui, BuildDetails(session, plan));
+            CuiHelper.AddUi(player, ui);
+        }
+
+        // Redraws the tree alone, for a new zoom level.
+        private void DrawTree(Session session)
+        {
+            var ui = new CuiElementContainer();
+            AddTree(ui, session, PlanRoutes(session.Player, session.Bench, session.Tree));
+            CuiHelper.AddUi(session.Player, ui);
+        }
+
+        private void AddTree(CuiElementContainer ui, Session session, RoutePlan plan)
+        {
+            var layout = GetLayout(session.Tree);
+            var scale = new TreeScale(session.Zoom);
+            TreeUi.AddTree(ui, layout, scale, session.SelectedNode);
+            TreeUi.AddRoute(ui, layout, scale, GetRoute(session, layout, plan));
 
             session.Drawn.Clear();
             foreach (var view in BuildNodeViews(session, layout, plan))
             {
                 session.Drawn[view.Id] = view.Fingerprint;
-                TreeUi.AddNode(ui, layout, view);
+                TreeUi.AddNode(ui, layout, scale, view);
             }
-
-            TreeUi.AddDetails(ui, BuildDetails(session, plan));
-            CuiHelper.AddUi(player, ui);
         }
 
         // Sends only what changed, which also keeps the player's scroll position.
         private void Refresh(Session session)
         {
             var layout = GetLayout(session.Tree);
+            var scale = new TreeScale(session.Zoom);
             var plan = PlanRoutes(session.Player, session.Bench, session.Tree);
 
             var ui = new CuiElementContainer();
+            TreeUi.AddRoute(ui, layout, scale, GetRoute(session, layout, plan));
             foreach (var view in BuildNodeViews(session, layout, plan))
             {
                 string drawn;
                 if (session.Drawn.TryGetValue(view.Id, out drawn) && drawn == view.Fingerprint) continue;
                 session.Drawn[view.Id] = view.Fingerprint;
-                TreeUi.AddNode(ui, layout, view);
+                TreeUi.AddNode(ui, layout, scale, view);
             }
 
             TreeUi.AddDetails(ui, BuildDetails(session, plan));
@@ -765,18 +885,32 @@ namespace Carbon.Plugins
             return layout;
         }
 
+        // The links that lead to the selected item and still have to be bought.
+        private static List<KeyValuePair<int, int>> GetRoute(Session session, TreeLayout layout, RoutePlan plan)
+        {
+            var links = new List<KeyValuePair<int, int>>();
+            var path = plan.GetPath(session.SelectedNode).Where(step => layout.Has(step.Id)).ToList();
+            for (var i = 1; i < path.Count; i++)
+            {
+                if (path[i].IsBuyable) links.Add(new KeyValuePair<int, int>(path[i - 1].Id, path[i].Id));
+            }
+            return links;
+        }
+
         private IEnumerable<NodeView> BuildNodeViews(Session session, TreeLayout layout, RoutePlan plan)
         {
             var player = session.Player;
+            var currency = Workbench.GetTechTreeResearchItem(session.Tree.techTreeLevel);
+            var route = new HashSet<int>(plan.GetMissing(session.SelectedNode).Select(step => step.Id));
             foreach (var node in session.Tree.nodes)
             {
                 if (!layout.Has(node.id)) continue;
 
-                var view = new NodeView { Id = node.id, IsSelected = node.id == session.SelectedNode };
+                var view = new NodeView { Id = node.id, IsSelected = node.id == session.SelectedNode, IsOnRoute = route.Contains(node.id) };
                 if (node.itemDef == null)
                 {
                     view.State = NodeState.Label;
-                    view.Name = node.IsGroup() ? node.groupName : Msg(player, "Start");
+                    view.Name = node.groupName;
                     yield return view;
                     continue;
                 }
@@ -785,20 +919,12 @@ namespace Carbon.Plugins
                 view.ItemId = node.itemDef.itemid;
                 view.Name = node.itemDef.displayName.english;
                 view.State = GetState(plan, step);
-                switch (view.State)
+                if (view.State == NodeState.Unlocked) view.Footer = Msg(player, "Unlocked");
+                else if (view.State == NodeState.NeedsOwnership) view.Footer = Msg(player, "NeedsDlc");
+                else
                 {
-                    case NodeState.Unlocked:
-                        view.Footer = Msg(player, "Unlocked");
-                        break;
-                    case NodeState.NeedsOwnership:
-                        view.Footer = Msg(player, "NeedsDlc");
-                        break;
-                    case NodeState.Available:
-                        view.Footer = step.Price.ToString();
-                        break;
-                    default:
-                        view.Footer = Msg(player, "PriceWithTotal", step.Price, plan.GetMissing(node.id).Sum(s => s.Price));
-                        break;
+                    view.Footer = step.Price.ToString();
+                    view.CurrencyItemId = currency.itemid;
                 }
                 yield return view;
             }
@@ -820,58 +946,60 @@ namespace Carbon.Plugins
 
             var view = new DetailsView
             {
+                CloseText = Msg(player, "Close"),
                 CurrencyItemId = currency.itemid,
-                Balance = Msg(player, "YouHave", have),
+                Balance = have.ToString(),
                 Message = session.Message,
                 MessageIsError = session.MessageIsError
             };
 
             var node = session.SelectedNode < 0 ? null : session.Tree.GetByID(session.SelectedNode);
-            if (node == null || node.itemDef == null)
-            {
-                view.Hint = Msg(player, "SelectHint");
-                return view;
-            }
+            if (node == null || node.itemDef == null) return view;
 
-            var step = plan.Get(node.id);
             view.ItemId = node.itemDef.itemid;
             view.Name = node.itemDef.displayName.english;
+            view.Description = node.itemDef.displayDescription == null ? null : node.itemDef.displayDescription.english;
+            view.Ingredients = DescribeIngredients(node.itemDef);
 
+            var step = plan.Get(node.id);
             var state = GetState(plan, step);
             if (state == NodeState.Unlocked)
             {
-                view.State = Msg(player, "StateUnlocked");
+                view.UnlockedText = Msg(player, "Unlocked");
                 return view;
             }
             if (state == NodeState.NeedsOwnership)
             {
-                view.State = Msg(player, "StateNeedsDlc");
+                view.UnavailableText = Msg(player, "NeedsDlc");
+                view.Note = Msg(player, "NeedsDlcHint");
                 return view;
             }
 
             var missing = plan.GetMissing(node.id);
             var total = missing.Sum(s => s.Price);
-            view.State = state == NodeState.Available ? Msg(player, "StateAvailable") : Msg(player, "StateLocked", missing.Count - 1);
-            view.ItemPrice = Msg(player, "ItemPrice", step.Price);
-            view.Total = Msg(player, "Total", total);
+            view.TotalCost = total.ToString();
 
             if (missing.Count > 1)
             {
-                var names = missing.Where(s => s.Id != node.id).Select(s => session.Tree.GetByID(s.Id).itemDef.displayName.english).ToList();
-                view.AlsoUnlocksTitle = Msg(player, "AlsoUnlocks");
-                view.AlsoUnlocks = names.Take(TreeUi.MaxListedItems).ToList();
+                view.SingleCost = step.Price.ToString();
+                view.SingleCostText = Msg(player, "SingleCost");
+
+                var names = missing.Select(s => session.Tree.GetByID(s.Id).itemDef.displayName.english).ToList();
+                view.PathTitle = Msg(player, "PathTitle", names.Count);
+                view.PathItems = names.Take(TreeUi.MaxListedItems).ToList();
                 if (names.Count > TreeUi.MaxListedItems)
-                    view.AlsoUnlocks.Add(Msg(player, "AndMore", names.Count - TreeUi.MaxListedItems));
+                    view.PathItems.Add(Msg(player, "AndMore", names.Count - TreeUi.MaxListedItems));
             }
 
             if (have >= total)
             {
-                view.ConfirmText = missing.Count > 1 ? Msg(player, "UnlockPath", missing.Count, total) : Msg(player, "Unlock", total);
+                view.ConfirmText = Msg(player, missing.Count > 1 ? "UnlockPathButton" : "UnlockButton");
                 view.ConfirmCommand = $"ctt.unlock {node.id} {session.Offer} {total}";
             }
             else
             {
-                view.ConfirmText = Msg(player, "NotEnough", total - have);
+                view.ConfirmText = Msg(player, "CantAfford");
+                view.Note = Msg(player, "NeedMore", total - have);
             }
 
             var saveChance = bench.GetTechTreeSaveChance();
@@ -881,11 +1009,21 @@ namespace Carbon.Plugins
             {
                 var price = GetPrototypePrice(bench, step.Price);
                 var chance = Mathf.RoundToInt((1f - bench.GetTechTreeFailChance()) * 100f);
-                view.PrototypeText = Msg(player, "Prototype", price, chance);
+                view.PrototypeCost = price.ToString();
+                view.PrototypeText = Msg(player, "PrototypeButton", chance);
                 view.PrototypeNote = Msg(player, "PrototypeHint");
                 if (have >= price) view.PrototypeCommand = $"ctt.prototype {node.id} {session.Offer} {price}";
             }
             return view;
+        }
+
+        private static string DescribeIngredients(ItemDefinition item)
+        {
+            if (item.Blueprint == null) return null;
+            var ingredients = item.Blueprint.GetIngredients();
+            return ingredients == null ? null : string.Join(", ", ingredients
+                .Where(i => i.itemDef != null)
+                .Select(i => $"{Mathf.RoundToInt(i.amount)} {i.itemDef.displayName.english}"));
         }
 
         #endregion
@@ -900,6 +1038,9 @@ namespace Carbon.Plugins
                 $"{Name} {Version} | game mode: {(mode == null ? "none" : mode.shortname)} | era: {ConVar.Server.Era}",
                 $"{LegacyInteractionConVar}: {ConsoleSystem.Index.Server.Find(LegacyInteractionConVar)?.String ?? "missing"}"
             };
+
+            foreach (var pair in _config.Sounds)
+                lines.Add($"sound {pair.Key}: {pair.Value} ({(EffectExists(pair.Value) ? "found" : "not found")})");
 
             foreach (var pair in _treeKeys)
             {
@@ -1011,20 +1152,21 @@ namespace Carbon.Plugins
                 return _steps.TryGetValue(id, out step) ? step : null;
             }
 
+            // The route from the start of the tree to this node, ending with the node itself.
+            public List<RouteStep> GetPath(int id)
+            {
+                var path = new List<RouteStep>();
+                if (!_steps.ContainsKey(id)) return path;
+                path.Add(_steps[id]);
+                while (_previous.TryGetValue(id, out id)) path.Add(_steps[id]);
+                path.Reverse();
+                return path;
+            }
+
             // Everything to buy to own this node, in order, ending with the node itself.
             public List<RouteStep> GetMissing(int id)
             {
-                var missing = new List<RouteStep>();
-                if (!_steps.ContainsKey(id)) return missing;
-                while (true)
-                {
-                    if (_steps[id].IsBuyable) missing.Add(_steps[id]);
-                    int previous;
-                    if (!_previous.TryGetValue(id, out previous)) break;
-                    id = previous;
-                }
-                missing.Reverse();
-                return missing;
+                return GetPath(id).Where(step => step.IsBuyable).ToList();
             }
         }
 
@@ -1042,46 +1184,43 @@ namespace Carbon.Plugins
             public bool IsShown;
         }
 
-        // Turns the game's own node positions into window positions, whatever units and direction they use.
+        // Turns the game's own node positions into columns and rows, whatever units and direction they use.
+        // The first row is 0 and the middle of the tree is column 0.
         public class TreeLayout
         {
-            public const float NodeWidth = 92f;
-            public const float NodeHeight = 92f;
-            private const float CellWidth = 104f;
-            private const float CellHeight = 116f;
-            private const float Margin = 24f;
-
-            private readonly Dictionary<int, Vector2> _topLeft = new Dictionary<int, Vector2>();
+            private readonly Dictionary<int, Vector2> _cells = new Dictionary<int, Vector2>();
             public readonly List<KeyValuePair<int, int>> Links = new List<KeyValuePair<int, int>>();
-            public float Width { get; private set; }
-            public float Height { get; private set; }
-            public float StartX { get; private set; } = 0.5f;
+
+            // How far the outermost boxes are from the middle, and how far the last row is from the first.
+            public float HalfColumns { get; private set; }
+            public float LastRow { get; private set; }
+
+            // The column above which the tree starts.
+            public float TopColumn { get; private set; }
 
             public TreeLayout(List<LayoutNode> all)
             {
+                // The entry node holds no item, and the vanilla window does not show it.
                 var byId = all.ToDictionary(n => n.Id, n => n);
+                var entry = all.FirstOrDefault(n => n.IsEntry);
+                if (entry != null) entry.IsShown = false;
                 var shown = all.Where(n => n.IsShown).ToList();
-                Width = Margin * 2f;
-                Height = Margin * 2f;
                 if (shown.Count == 0) return;
 
-                var entry = shown.FirstOrDefault(n => n.IsEntry);
                 // The start of the tree goes at the top, so flip the tree if the game counts upwards.
-                var flip = entry == null || entry.Y > shown.Average(n => n.Y);
-                var scale = FindScale(shown);
-                var minX = shown.Min(n => n.X);
+                var flip = entry != null && entry.Y > shown.Average(n => n.Y);
+                var unit = FindUnit(shown);
+                var middle = (shown.Min(n => n.X) + shown.Max(n => n.X)) / 2f;
                 var top = flip ? shown.Max(n => n.Y) : shown.Min(n => n.Y);
 
                 foreach (var node in shown)
                 {
-                    var x = Margin + (node.X - minX) * scale;
-                    var y = Margin + (flip ? top - node.Y : node.Y - top) * scale;
-                    _topLeft[node.Id] = new Vector2(x, y);
-                    Width = Math.Max(Width, x + NodeWidth + Margin);
-                    Height = Math.Max(Height, y + NodeHeight + Margin);
+                    var cell = new Vector2((node.X - middle) / unit, (flip ? top - node.Y : node.Y - top) / unit);
+                    _cells[node.Id] = cell;
+                    HalfColumns = Math.Max(HalfColumns, Math.Abs(cell.x));
+                    LastRow = Math.Max(LastRow, cell.y);
                 }
-                if (entry != null) StartX = _topLeft[entry.Id].x + NodeWidth / 2f;
-                else StartX = Width / 2f;
+                TopColumn = _cells.Values.Where(c => c.y < 0.5f).Average(c => c.x);
 
                 foreach (var node in shown)
                 {
@@ -1089,32 +1228,27 @@ namespace Carbon.Plugins
                 }
             }
 
-            public bool Has(int id) => _topLeft.ContainsKey(id);
+            public bool Has(int id) => _cells.ContainsKey(id);
 
-            public Vector2 TopLeft(int id) => _topLeft[id];
+            public Vector2 Cell(int id) => _cells[id];
 
-            // The smallest scale at which no two boxes overlap. The limit stops one badly placed pair from stretching the tree.
-            private static float FindScale(List<LayoutNode> nodes)
+            // The usual distance between neighbours. The middle value, so one badly placed pair does not stretch the tree.
+            private static float FindUnit(List<LayoutNode> nodes)
             {
-                var needs = new List<float>();
+                var distances = new List<float>();
                 foreach (var a in nodes)
                 {
-                    var need = 0f;
+                    var nearest = float.MaxValue;
                     foreach (var b in nodes)
                     {
-                        if (a == b) continue;
-                        var dx = Math.Abs(a.X - b.X);
-                        var dy = Math.Abs(a.Y - b.Y);
-                        if (dx < 0.001f && dy < 0.001f) continue;
-                        var forX = dx < 0.001f ? float.MaxValue : CellWidth / dx;
-                        var forY = dy < 0.001f ? float.MaxValue : CellHeight / dy;
-                        need = Math.Max(need, Math.Min(forX, forY));
+                        var distance = Math.Max(Math.Abs(a.X - b.X), Math.Abs(a.Y - b.Y));
+                        if (distance > 0.001f) nearest = Math.Min(nearest, distance);
                     }
-                    if (need > 0f) needs.Add(need);
+                    if (nearest < float.MaxValue) distances.Add(nearest);
                 }
-                if (needs.Count == 0) return 1f;
-                needs.Sort();
-                return Math.Min(needs[needs.Count - 1], needs[needs.Count / 2] * 2f);
+                if (distances.Count == 0) return 1f;
+                distances.Sort();
+                return distances[distances.Count / 2];
             }
 
             // Looks through hidden nodes, so that the lines still connect what is on screen.
@@ -1139,6 +1273,31 @@ namespace Carbon.Plugins
             }
         }
 
+        // The sizes used at one zoom level. The proportions are those of the vanilla window, and so is the default size.
+        // Everything is a whole, even number, because boxes and text on part of a pixel look blurry.
+        public class TreeScale
+        {
+            private static readonly int[] CellWidths = { 36, 52, 72, 96, 118, 144 };
+
+            public const int Default = 4;
+            public static int Count => CellWidths.Length;
+
+            public readonly int CellWidth;
+            public readonly int CellHeight;
+            public readonly int Box;
+
+            public TreeScale(int level)
+            {
+                CellWidth = CellWidths[level];
+                CellHeight = Even(CellWidth * 4f / 3f);
+                Box = Even(CellWidth * 0.83f);
+            }
+
+            public bool ShowsNames => Box >= 76;
+
+            public static int Even(float value) => Mathf.RoundToInt(value / 2f) * 2;
+        }
+
         #endregion
 
         #region Window (no game types)
@@ -1158,30 +1317,38 @@ namespace Carbon.Plugins
             public int ItemId;
             public string Name;
             public string Footer;
+            public int CurrencyItemId;
             public NodeState State;
             public bool IsSelected;
+            public bool IsOnRoute;
 
-            public string Fingerprint => $"{State}|{Footer}|{IsSelected}";
+            public string Fingerprint => $"{State}|{Footer}|{IsSelected}|{IsOnRoute}";
         }
 
         public class DetailsView
         {
+            public string CloseText;
             public int CurrencyItemId;
             public string Balance;
-            public string Hint;
             public int ItemId;
             public string Name;
-            public string State;
-            public string ItemPrice;
-            public string Total;
-            public string AlsoUnlocksTitle;
-            public List<string> AlsoUnlocks;
-            public string SalvageNote;
+            public string Description;
+            public string Ingredients;
+            public string PathTitle;
+            public List<string> PathItems;
+            public string UnlockedText;
+            public string UnavailableText;
+            public string SingleCost;
+            public string SingleCostText;
+            public string TotalCost;
             public string ConfirmText;
             public string ConfirmCommand;
+            public string PrototypeCost;
             public string PrototypeText;
             public string PrototypeCommand;
             public string PrototypeNote;
+            public string SalvageNote;
+            public string Note;
             public string Message;
             public bool MessageIsError;
         }
@@ -1189,52 +1356,101 @@ namespace Carbon.Plugins
         public static class TreeUi
         {
             public const string Root = "CustomTechTree";
+            public const string Probe = "CustomTechTreeProbe";
             public const int MaxListedItems = 8;
 
             private const string Scroll = Root + ".scroll";
+            private const string RouteLayer = Root + ".routelayer";
+            private const string Route = Root + ".route";
             private const string Details = Root + ".details";
             private const string Bold = "robotocondensed-bold.ttf";
             private const string Regular = "robotocondensed-regular.ttf";
-            private const float DetailsWidth = 270f;
-            private const float HeaderHeight = 44f;
-            private const float ViewWidth = 980f;
-            private const float ViewHeight = 665f;
-            private const float LineWidth = 2f;
+            private const string BlurMaterial = "assets/content/ui/uibackgroundblur.mat";
+            private const string LockSprite = "assets/icons/lock.png";
+            private const string CloseSprite = "assets/icons/close.png";
 
-            private const string White = "0.95 0.93 0.90 1";
-            private const string Muted = "0.95 0.93 0.90 0.60";
-            private const string Green = "0.36 0.45 0.22 1";
-            private const string Blue = "0.16 0.40 0.58 1";
-            private const string Grey = "0.24 0.23 0.22 1";
-            private const string Red = "0.62 0.22 0.17 1";
-            private const string LineColor = "0.55 0.53 0.50 0.7";
+            // The window is 1280 units wide. At 1920 pixels a unit is 1.5 pixels, so even numbers land on whole pixels.
+            private const int DetailsWidth = 284;
+            private const int HeaderHeight = 44;
+            private const int ViewWidth = 1280 - DetailsWidth;
+            private const int ViewHeight = 720 - HeaderHeight;
+            private const int SideMargin = 60;
+            private const int TopMargin = 60;
 
-            public static void AddFrame(CuiElementContainer ui, TreeLayout layout, string title, string close, string upgrades)
+            // Taken from screenshots of the vanilla window. The backdrop lets the blurred world through.
+            private static readonly string Backdrop = Rgb(28, 28, 23, 0.75f);
+            private static readonly string Bar = Rgb(42, 42, 34);
+            private static readonly string DarkBox = Rgb(28, 33, 27);
+            private static readonly string BoxHeader = Rgb(85, 82, 75);
+            private static readonly string BoxBody = Rgb(69, 66, 59);
+            private static readonly string White = Rgb(228, 220, 212);
+            private static readonly string Muted = Rgb(160, 154, 146);
+            private static readonly string Yellow = Rgb(250, 200, 85);
+            private static readonly string Green = Rgb(111, 137, 66);
+            private static readonly string GreenText = Rgb(186, 214, 139);
+            private static readonly string DarkGreen = Rgb(52, 64, 36);
+            private static readonly string Orange = Rgb(176, 52, 1);
+            private static readonly string OrangeText = Rgb(240, 115, 45);
+            private static readonly string Amber = Rgb(140, 97, 31);
+            private static readonly string LineColor = Rgb(95, 95, 95);
+            private static readonly string RouteColor = Rgb(101, 137, 163);
+            private static readonly string SelectedFill = Rgb(45, 80, 102);
+            private static readonly string AvailableFill = Rgb(22, 22, 24);
+            private static readonly string RouteFill = Rgb(34, 35, 32);
+            private static readonly string LockedFill = Rgb(0, 0, 0, 0.4f);
+            private const string Clear = "0 0 0 0";
+
+            public static void AddFrame(CuiElementContainer ui, string tab, string zoom, string upgrades)
             {
                 ui.Add(new CuiPanel
                 {
-                    Image = { Color = "0.09 0.09 0.08 0.97" },
+                    Image = { Color = Backdrop, Material = BlurMaterial },
                     RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1" },
-                    CursorEnabled = true
+                    CursorEnabled = true,
+                    KeyboardEnabled = true
                 }, "Overlay", Root, Root);
 
-                AddText(ui, Root, title, 20, White, TextAnchor.MiddleLeft, Bold, "0 1", "1 1", $"20 -{N(HeaderHeight)}", $"-{N(DetailsWidth + 20f)} 0");
-                AddButton(ui, Root, close, 14, Red, "ctt.close", "1 1", "1 1", "-110 -38", "-12 -8");
-                if (upgrades != null) AddButton(ui, Root, upgrades, 14, Grey, "ctt.upgrades", "1 1", "1 1", "-220 -38", "-120 -8");
+                AddPanel(ui, Root, Bar, "0 1", "1 1", $"0 -{HeaderHeight}", $"-{DetailsWidth} 0");
+                AddPanel(ui, Root, Green, "0 1", "0 1", $"0 -{HeaderHeight}", "112 0");
+                AddText(ui, Root, tab, 14, GreenText, TextAnchor.MiddleCenter, Bold, "0 1", "0 1", $"0 -{HeaderHeight}", "112 0");
 
-                // A small tree still fills the view, and one side never scrolls past the edge.
-                var width = Math.Max(layout.Width, ViewWidth);
-                var height = Math.Max(layout.Height, ViewHeight);
-                var spare = width - ViewWidth;
-                var startAt = spare <= 0f ? 0f : Mathf.Clamp01((layout.StartX - ViewWidth / 2f) / spare);
+                AddText(ui, Root, zoom, 14, Muted, TextAnchor.MiddleRight, Bold, "1 1", "1 1", $"-{DetailsWidth + 340} -{HeaderHeight}", $"-{DetailsWidth + 230} 0");
+                AddButton(ui, Root, "-", 22, BoxBody, White, "ctt.zoom -1", "1 1", "1 1", $"-{DetailsWidth + 220} -38", $"-{DetailsWidth + 184} -6");
+                AddButton(ui, Root, "+", 22, BoxBody, White, "ctt.zoom 1", "1 1", "1 1", $"-{DetailsWidth + 180} -38", $"-{DetailsWidth + 144} -6");
+                if (upgrades != null)
+                    AddButton(ui, Root, upgrades, 14, BoxBody, White, "ctt.upgrades", "1 1", "1 1", $"-{DetailsWidth + 120} -38", $"-{DetailsWidth + 12} -6");
+            }
+
+            // Draws the scrolling area and the lines. Sending it again replaces the tree on screen.
+            public static void AddTree(CuiElementContainer ui, TreeLayout layout, TreeScale scale, int focusNode)
+            {
+                // The content fills the view, plus whatever the tree needs beyond that.
+                var width = 2f * (layout.HalfColumns * scale.CellWidth + scale.Box / 2f + SideMargin);
+                var height = layout.LastRow * scale.CellHeight + scale.Box + TopMargin * 2f;
+                var extraWidth = TreeScale.Even(Math.Max(0f, width - ViewWidth) / 2f) * 2;
+                var extraHeight = TreeScale.Even(Math.Max(0f, height - ViewHeight));
+
+                // Starts at the top of the tree, or around the selected item.
+                var focusX = layout.TopColumn * scale.CellWidth;
+                var startY = 1f;
+                if (layout.Has(focusNode))
+                {
+                    var cell = layout.Cell(focusNode);
+                    focusX = cell.x * scale.CellWidth;
+                    var focusY = TopMargin + scale.Box / 2f + cell.y * scale.CellHeight;
+                    if (extraHeight > 0) startY = 1f - Mathf.Clamp01((focusY - ViewHeight / 2f) / extraHeight);
+                }
+                var startX = extraWidth > 0 ? Mathf.Clamp01(0.5f + focusX / extraWidth) : 0.5f;
 
                 ui.Add(new CuiElement
                 {
                     Name = Scroll,
                     Parent = Root,
+                    DestroyUi = Scroll,
                     Components =
                     {
-                        new CuiImageComponent { Color = "0.13 0.13 0.12 1" },
+                        // Catches the mouse, so that dragging works between the boxes as well.
+                        new CuiImageComponent { Color = Clear },
                         new CuiScrollViewComponent
                         {
                             Horizontal = true,
@@ -1245,159 +1461,283 @@ namespace Carbon.Plugins
                             ScrollSensitivity = 30f,
                             ContentTransform = new CuiRectTransform
                             {
-                                AnchorMin = "0 1",
-                                AnchorMax = "0 1",
-                                OffsetMin = $"0 -{N(height)}",
-                                OffsetMax = $"{N(width)} 0"
+                                AnchorMin = "0 0",
+                                AnchorMax = "1 1",
+                                OffsetMin = $"-{extraWidth / 2} -{extraHeight}",
+                                OffsetMax = $"{extraWidth / 2} 0"
                             },
-                            HorizontalNormalizedPosition = startAt,
-                            VerticalNormalizedPosition = 1f,
-                            HorizontalScrollbar = new CuiScrollbar { Size = 8f, AutoHide = true, HandleColor = "0.5 0.48 0.45 1", TrackColor = "0.1 0.1 0.1 1" },
-                            VerticalScrollbar = new CuiScrollbar { Size = 8f, AutoHide = true, HandleColor = "0.5 0.48 0.45 1", TrackColor = "0.1 0.1 0.1 1" }
+                            HorizontalNormalizedPosition = startX,
+                            VerticalNormalizedPosition = startY,
+                            HorizontalScrollbar = CreateScrollbar(true),
+                            VerticalScrollbar = CreateScrollbar(false)
                         },
                         new CuiRectTransformComponent
                         {
                             AnchorMin = "0 0",
                             AnchorMax = "1 1",
-                            OffsetMin = "12 12",
-                            OffsetMax = $"-{N(DetailsWidth + 20f)} -{N(HeaderHeight)}"
+                            OffsetMin = "0 0",
+                            OffsetMax = $"-{DetailsWidth} -{HeaderHeight}"
                         }
                     }
                 });
+
+                AddLines(ui, Scroll, layout, scale, layout.Links, LineColor);
+
+                // Holds the highlighted route, so that it can be replaced and still stay behind the boxes.
+                AddLayer(ui, Scroll, RouteLayer, null);
             }
 
-            public static void AddLines(CuiElementContainer ui, TreeLayout layout)
+            public static void AddRoute(CuiElementContainer ui, TreeLayout layout, TreeScale scale, List<KeyValuePair<int, int>> links)
             {
-                foreach (var link in layout.Links)
-                {
-                    var from = layout.TopLeft(link.Key);
-                    var to = layout.TopLeft(link.Value);
-                    var fromX = from.x + TreeLayout.NodeWidth / 2f;
-                    var toX = to.x + TreeLayout.NodeWidth / 2f;
-                    var fromY = from.y + TreeLayout.NodeHeight / 2f;
-                    var toY = to.y + TreeLayout.NodeHeight / 2f;
+                AddLayer(ui, RouteLayer, Route, Route);
+                AddLines(ui, Route, layout, scale, links, RouteColor);
+            }
 
-                    // Runs from centre to centre, behind the boxes, and turns in the gap just above the lower box.
-                    var turnY = Math.Abs(fromY - toY) < TreeLayout.NodeHeight ? fromY : Math.Max(from.y, to.y) - 10f;
-                    AddLine(ui, fromX, fromY, fromX, turnY);
-                    AddLine(ui, fromX, turnY, toX, turnY);
-                    AddLine(ui, toX, turnY, toX, toY);
+            private static void AddLayer(CuiElementContainer ui, string parent, string name, string replaces)
+            {
+                ui.Add(new CuiElement
+                {
+                    Name = name,
+                    Parent = parent,
+                    DestroyUi = replaces,
+                    Components = { new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "1 1", OffsetMin = "0 0", OffsetMax = "0 0" } }
+                });
+            }
+
+            // Without "invert" the client draws a horizontal scrollbar back to front.
+            private static CuiScrollbar CreateScrollbar(bool invert)
+            {
+                return new CuiScrollbar { Invert = invert, Size = 4f, AutoHide = true, HandleColor = White, TrackColor = Clear };
+            }
+
+            private static int CentreX(TreeLayout layout, TreeScale scale, int id) => TreeScale.Even(layout.Cell(id).x * scale.CellWidth);
+
+            private static int TopY(TreeLayout layout, TreeScale scale, int id) => TopMargin + TreeScale.Even(layout.Cell(id).y * scale.CellHeight);
+
+            // As in the vanilla window: down from the upper box, across half-way between the rows, down to the lower box.
+            private static void AddLines(CuiElementContainer ui, string parent, TreeLayout layout, TreeScale scale, List<KeyValuePair<int, int>> links, string color)
+            {
+                var gap = scale.CellHeight - scale.Box;
+                var space = gap / 10;
+                var thickness = scale.CellWidth >= 96 ? 2 : 1;
+                var drawn = new HashSet<string>();
+                foreach (var link in links)
+                {
+                    var fromX = CentreX(layout, scale, link.Key);
+                    var toX = CentreX(layout, scale, link.Value);
+                    var fromY = TopY(layout, scale, link.Key) + scale.Box;
+                    var toY = TopY(layout, scale, link.Value);
+                    var turnY = toY - gap / 2;
+                    if (turnY > fromY)
+                    {
+                        AddLine(ui, parent, color, fromX, fromY + space, fromX, turnY, thickness, drawn);
+                        AddLine(ui, parent, color, fromX, turnY, toX, turnY, thickness, drawn);
+                        AddLine(ui, parent, color, toX, turnY, toX, toY - space, thickness, drawn);
+                        continue;
+                    }
+
+                    // Side by side, or upwards. The vanilla trees have none, but a future one might.
+                    var middle = scale.Box / 2;
+                    AddLine(ui, parent, color, fromX, fromY - middle, toX, fromY - middle, thickness, drawn);
+                    AddLine(ui, parent, color, toX, fromY - middle, toX, toY + middle, thickness, drawn);
                 }
             }
 
-            private static void AddLine(CuiElementContainer ui, float x1, float y1, float x2, float y2)
+            private static void AddLine(CuiElementContainer ui, string parent, string color, int x1, int y1, int x2, int y2, int thickness, HashSet<string> drawn)
             {
-                if (Math.Abs(x1 - x2) < 0.5f && Math.Abs(y1 - y2) < 0.5f) return;
-                const float half = LineWidth / 2f;
-                ui.Add(new CuiPanel
-                {
-                    Image = { Color = LineColor },
-                    RectTransform =
-                    {
-                        AnchorMin = "0 1",
-                        AnchorMax = "0 1",
-                        OffsetMin = $"{N(Math.Min(x1, x2) - half)} {N(-Math.Max(y1, y2) - half)}",
-                        OffsetMax = $"{N(Math.Max(x1, x2) + half)} {N(-Math.Min(y1, y2) + half)}"
-                    }
-                }, Scroll);
+                if (x1 == x2 && y1 == y2) return;
+                var low = thickness / 2;
+                var high = thickness - low;
+                var offsetMin = $"{Math.Min(x1, x2) - low} {-Math.Max(y1, y2) - low}";
+                var offsetMax = $"{Math.Max(x1, x2) + high} {-Math.Min(y1, y2) + high}";
+                // Branches share parts of their lines.
+                if (drawn.Add(offsetMin + "|" + offsetMax)) AddPanel(ui, parent, color, "0.5 1", "0.5 1", offsetMin, offsetMax);
             }
 
             // Sending a node again replaces the one on screen.
-            public static void AddNode(CuiElementContainer ui, TreeLayout layout, NodeView view)
+            public static void AddNode(CuiElementContainer ui, TreeLayout layout, TreeScale scale, NodeView view)
             {
                 var name = $"{Root}.node.{view.Id}";
-                var at = layout.TopLeft(view.Id);
-                var isLabel = view.State == NodeState.Label;
-                var border = view.IsSelected ? White : "0 0 0 0.6";
+                var left = CentreX(layout, scale, view.Id) - scale.Box / 2;
+                var top = TopY(layout, scale, view.Id);
+                var isLocked = view.State == NodeState.Locked || view.State == NodeState.NeedsOwnership;
 
-                ui.Add(new CuiPanel
+                string border = null;
+                var fill = AvailableFill;
+                if (view.IsSelected)
                 {
-                    Image = { Color = border },
+                    border = RouteColor;
+                    fill = SelectedFill;
+                }
+                else if (view.State == NodeState.Unlocked)
+                {
+                    border = Green;
+                    fill = DarkGreen;
+                }
+                else if (view.IsOnRoute)
+                {
+                    border = RouteColor;
+                    if (isLocked) fill = RouteFill;
+                }
+                else if (!isLocked) border = LineColor;
+
+                ui.Add(new CuiButton
+                {
+                    Button = { Color = border ?? LockedFill, Command = view.State == NodeState.Label ? null : $"ctt.select {view.Id}" },
                     RectTransform =
                     {
-                        AnchorMin = "0 1",
-                        AnchorMax = "0 1",
-                        OffsetMin = $"{N(at.x)} {N(-at.y - TreeLayout.NodeHeight)}",
-                        OffsetMax = $"{N(at.x + TreeLayout.NodeWidth)} {N(-at.y)}"
-                    }
+                        AnchorMin = "0.5 1",
+                        AnchorMax = "0.5 1",
+                        OffsetMin = $"{left} {-top - scale.Box}",
+                        OffsetMax = $"{left + scale.Box} {-top}"
+                    },
+                    Text = { Text = "" }
                 }, Scroll, name, name);
-
-                if (isLabel)
+                if (border != null)
                 {
-                    AddPanel(ui, name, Grey, "0 0", "1 1", "2 2", "-2 -2");
-                    AddText(ui, name, view.Name, 13, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 1", "4 4", "-4 -4");
+                    var edge = scale.CellWidth >= 96 ? 2 : 1;
+                    AddPanel(ui, name, fill, "0 0", "1 1", $"{edge} {edge}", $"-{edge} -{edge}");
+                }
+
+                if (view.State == NodeState.Label)
+                {
+                    AddText(ui, name, view.Name, 12, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 1", "2 2", "-2 -2");
                     return;
                 }
 
-                var body = name + ".body";
-                ui.Add(new CuiButton
+                var fontSize = scale.Box >= 110 ? 12 : scale.Box >= 90 ? 11 : 10;
+                var footerHeight = scale.Box >= 90 ? 18 : scale.Box >= 50 ? 16 : 10;
+                var nameHeight = scale.ShowsNames ? fontSize * 2 + 6 : 0;
+                var icon = TreeScale.Even(scale.Box - footerHeight - nameHeight - 6);
+                AddIcon(ui, name, view.ItemId, "0.5 1", "0.5 1", $"-{icon / 2} -{icon + 4}", $"{icon / 2} -4");
+                if (isLocked)
                 {
-                    Button = { Color = ColorOf(view.State), Command = $"ctt.select {view.Id}" },
-                    RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1", OffsetMin = "2 2", OffsetMax = "-2 -2" },
-                    Text = { Text = "" }
-                }, name, body);
+                    var size = Math.Max(8, TreeScale.Even(scale.Box * 0.2f));
+                    AddSprite(ui, name, LockSprite, Muted, "0 1", "0 1", $"4 -{size + 4}", $"{size + 4} -4");
+                }
+                if (scale.ShowsNames)
+                    AddText(ui, name, view.Name, fontSize, White, TextAnchor.MiddleCenter, Regular, "0 0", "1 0", $"2 {footerHeight}", $"-2 {footerHeight + nameHeight}");
 
-                var dim = view.State == NodeState.Locked || view.State == NodeState.NeedsOwnership;
-                AddIcon(ui, body, view.ItemId, dim ? "1 1 1 0.45" : "1 1 1 1", "0.5 1", "0.5 1", "-21 -45", "21 -3");
-                AddText(ui, body, view.Name, 10, dim ? Muted : White, TextAnchor.MiddleCenter, Regular, "0 0", "1 0", "2 17", "-2 43");
-                AddText(ui, body, view.Footer, 12, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", "2 1", "-2 17");
+                if (view.CurrencyItemId == 0)
+                {
+                    // The colour and the lock already say this where there is no room for the word.
+                    if (scale.ShowsNames)
+                        AddText(ui, name, view.Footer, fontSize, view.State == NodeState.Unlocked ? GreenText : Muted, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", "2 2", $"-2 {footerHeight}");
+                    return;
+                }
+                if (!scale.ShowsNames)
+                {
+                    AddText(ui, name, view.Footer, scale.Box >= 50 ? 12 : 9, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", "0 0", $"0 {footerHeight}");
+                    return;
+                }
+                AddIcon(ui, name, view.CurrencyItemId, "0.5 0", "0.5 0", $"-18 4", $"-4 18");
+                AddText(ui, name, view.Footer, fontSize + 2, White, TextAnchor.MiddleLeft, Bold, "0.5 0", "1 0", "2 2", $"0 {footerHeight + 2}");
             }
 
+            // The whole right-hand column, including the balance and the close button above it.
             public static void AddDetails(CuiElementContainer ui, DetailsView view)
             {
                 ui.Add(new CuiPanel
                 {
-                    Image = { Color = "0.15 0.15 0.14 1" },
-                    RectTransform = { AnchorMin = "1 0", AnchorMax = "1 1", OffsetMin = $"-{N(DetailsWidth + 12f)} 12", OffsetMax = $"-12 -{N(HeaderHeight)}" }
+                    Image = { Color = Bar },
+                    RectTransform = { AnchorMin = "1 0", AnchorMax = "1 1", OffsetMin = $"-{DetailsWidth} 0", OffsetMax = "0 0" }
                 }, Root, Details, Details);
 
-                AddIcon(ui, Details, view.CurrencyItemId, "1 1 1 1", "0 1", "0 1", "10 -38", "40 -8");
-                AddText(ui, Details, view.Balance, 16, White, TextAnchor.MiddleLeft, Bold, "0 1", "1 1", "48 -38", "-10 -8");
+                AddPanel(ui, Details, DarkBox, "0 1", "0 1", $"0 -{HeaderHeight}", "142 0");
+                AddIcon(ui, Details, view.CurrencyItemId, "0 1", "0 1", "8 -34", "32 -10");
+                AddText(ui, Details, view.Balance, 16, White, TextAnchor.MiddleCenter, Bold, "0 1", "0 1", $"44 -{HeaderHeight}", "142 0");
 
-                if (view.Message != null)
+                AddPanel(ui, Details, Muted, "0 1", "0 1", "154 -38", "186 -6");
+                AddSprite(ui, Details, CloseSprite, Bar, "0 1", "0 1", "160 -32", "180 -12");
+                AddButton(ui, Details, view.CloseText, 14, Clear, White, "ctt.close", "0 1", "1 1", $"142 -{HeaderHeight}", "0 0", 44);
+
+                if (view.Name == null) return;
+
+                AddIcon(ui, Details, view.ItemId, "0 1", "0 1", "12 -152", "100 -64");
+                AddText(ui, Details, view.Name, 18, White, TextAnchor.MiddleCenter, Bold, "0 1", "1 1", "108 -152", "-12 -64");
+                AddText(ui, Details, view.Description, 12, White, TextAnchor.UpperLeft, Bold, "0 1", "1 1", "12 -248", "-12 -164");
+                AddText(ui, Details, view.Ingredients, 12, Yellow, TextAnchor.UpperLeft, Bold, "0 1", "1 1", "12 -286", "-12 -252");
+
+                if (view.PathItems != null)
                 {
-                    AddPanel(ui, Details, view.MessageIsError ? Red : Green, "0 0", "1 0", "10 8", "-10 44");
-                    AddText(ui, Details, view.Message, 12, White, TextAnchor.MiddleCenter, Regular, "0 0", "1 0", "14 8", "-14 44");
+                    var height = view.PathItems.Count * 16 + 12;
+                    AddPanel(ui, Details, BoxHeader, "0 1", "1 1", "12 -316", "-12 -292");
+                    AddText(ui, Details, view.PathTitle, 12, White, TextAnchor.MiddleLeft, Bold, "0 1", "1 1", "18 -316", "-12 -292");
+                    AddPanel(ui, Details, BoxBody, "0 1", "1 1", $"12 -{316 + height}", "-12 -316");
+                    AddText(ui, Details, string.Join("\n", view.PathItems), 12, White, TextAnchor.UpperLeft, Regular, "0 1", "1 1", $"18 -{316 + height}", "-18 -322");
                 }
 
-                if (view.Hint != null)
+                AddCosts(ui, view);
+            }
+
+            // Built from the bottom of the column upwards.
+            private static void AddCosts(CuiElementContainer ui, DetailsView view)
+            {
+                var y = 12;
+                if (view.UnlockedText != null)
                 {
-                    AddText(ui, Details, view.Hint, 14, Muted, TextAnchor.MiddleCenter, Regular, "0 0", "1 1", "16 50", "-16 -50");
-                    return;
+                    AddPanel(ui, Details, Green, "0 0", "1 0", $"12 {y}", $"-12 {y + 54}");
+                    AddText(ui, Details, view.UnlockedText, 18, GreenText, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", $"12 {y}", $"-12 {y + 54}");
                 }
-
-                AddIcon(ui, Details, view.ItemId, "1 1 1 1", "0.5 1", "0.5 1", "-45 -140", "45 -50");
-                AddText(ui, Details, view.Name, 17, White, TextAnchor.MiddleCenter, Bold, "0 1", "1 1", "10 -184", "-10 -142");
-                AddText(ui, Details, view.State, 13, Muted, TextAnchor.MiddleCenter, Regular, "0 1", "1 1", "10 -204", "-10 -184");
-                if (view.Total == null) return;
-
-                AddText(ui, Details, view.ItemPrice, 14, White, TextAnchor.MiddleCenter, Regular, "0 1", "1 1", "10 -230", "-10 -210");
-                AddText(ui, Details, view.Total, 19, White, TextAnchor.MiddleCenter, Bold, "0 1", "1 1", "10 -258", "-10 -230");
-
-                if (view.AlsoUnlocks != null)
+                else if (view.UnavailableText != null)
                 {
-                    AddText(ui, Details, view.AlsoUnlocksTitle, 12, Muted, TextAnchor.UpperLeft, Bold, "0 1", "1 1", "16 -282", "-16 -266");
-                    AddText(ui, Details, string.Join("\n", view.AlsoUnlocks), 12, White, TextAnchor.UpperLeft, Regular, "0 1", "1 1", "16 -432", "-16 -282");
+                    AddPanel(ui, Details, BoxBody, "0 0", "1 0", $"12 {y}", $"-12 {y + 54}");
+                    AddText(ui, Details, view.UnavailableText, 18, Muted, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", $"12 {y}", $"-12 {y + 54}");
                 }
+                else
+                {
+                    var canAfford = view.ConfirmCommand != null;
+                    AddCostRow(ui, view, y, 54, view.TotalCost, canAfford ? White : OrangeText);
+                    AddButton(ui, Details, view.ConfirmText, 16, canAfford ? Green : Orange, White, view.ConfirmCommand, "0 0", "1 0", $"142 {y}", $"-12 {y + 54}");
+                }
+                y += 54;
+
+                if (view.SingleCost != null)
+                {
+                    AddCostRow(ui, view, y, 34, view.SingleCost, White);
+                    AddText(ui, Details, view.SingleCostText, 16, White, TextAnchor.MiddleCenter, Bold, "0 0", "1 0", $"142 {y}", $"-12 {y + 34}");
+                    y += 34;
+                }
+                y += 6;
 
                 if (view.PrototypeText != null)
                 {
-                    AddButton(ui, Details, view.PrototypeText, 13, view.PrototypeCommand == null ? Grey : "0.55 0.38 0.12 1", view.PrototypeCommand, "0 0", "1 0", "10 134", "-10 164");
-                    AddText(ui, Details, view.PrototypeNote, 10, Muted, TextAnchor.MiddleCenter, Regular, "0 0", "1 0", "10 166", "-10 194");
+                    var canTry = view.PrototypeCommand != null;
+                    AddCostRow(ui, view, y, 36, view.PrototypeCost, canTry ? White : OrangeText);
+                    AddButton(ui, Details, view.PrototypeText, 14, canTry ? Amber : BoxBody, canTry ? White : Muted, view.PrototypeCommand, "0 0", "1 0", $"142 {y}", $"-12 {y + 36}");
+                    y += 38;
+                    AddText(ui, Details, view.PrototypeNote, 11, Muted, TextAnchor.MiddleLeft, Regular, "0 0", "1 0", $"12 {y}", $"-12 {y + 30}");
+                    y += 32;
                 }
-                AddButton(ui, Details, view.ConfirmText, 16, view.ConfirmCommand == null ? Grey : Green, view.ConfirmCommand, "0 0", "1 0", "10 68", "-10 108");
                 if (view.SalvageNote != null)
-                    AddText(ui, Details, view.SalvageNote, 11, Muted, TextAnchor.MiddleCenter, Regular, "0 0", "1 0", "10 108", "-10 128");
+                {
+                    AddText(ui, Details, view.SalvageNote, 11, Muted, TextAnchor.MiddleLeft, Regular, "0 0", "1 0", $"12 {y}", $"-12 {y + 16}");
+                    y += 18;
+                }
+
+                var note = view.Message ?? view.Note;
+                if (note == null) return;
+                var isGood = view.Message != null && !view.MessageIsError;
+                AddText(ui, Details, note, 13, isGood ? GreenText : OrangeText, TextAnchor.LowerLeft, Bold, "0 0", "1 0", $"12 {y}", $"-12 {y + 36}");
             }
 
-            private static string ColorOf(NodeState state)
+            private static void AddCostRow(CuiElementContainer ui, DetailsView view, int y, int height, string cost, string color)
             {
-                switch (state)
+                AddPanel(ui, Details, DarkBox, "0 0", "1 0", $"12 {y}", $"-12 {y + height}");
+                AddIcon(ui, Details, view.CurrencyItemId, "0 0", "0 0", $"20 {y + height / 2 - 10}", $"40 {y + height / 2 + 10}");
+                AddText(ui, Details, cost, 16, color, TextAnchor.MiddleCenter, Bold, "0 0", "0 0", $"44 {y}", $"80 {y + height}");
+            }
+
+            // Sits in the layer that the client shows only while its own tech tree window is open.
+            public static void AddProbe(CuiElementContainer ui)
+            {
+                ui.Add(new CuiPanel
                 {
-                    case NodeState.Unlocked: return Green;
-                    case NodeState.Available: return Blue;
-                    default: return Grey;
-                }
+                    Image = { Color = Green },
+                    RectTransform = { AnchorMin = "0.5 0.5", AnchorMax = "0.5 0.5", OffsetMin = "-160 -50", OffsetMax = "160 50" }
+                }, "TechTree", Probe, Probe);
+                AddText(ui, Probe, "Custom Tech Tree test panel", 16, White, TextAnchor.MiddleCenter, Bold, "0 0.5", "1 1", "0 0", "0 0");
+                AddButton(ui, Probe, "CLICK ME", 14, DarkBox, White, "ctt.probe 1", "0.5 0", "0.5 0", "-60 10", "60 44");
             }
 
             private static void AddPanel(CuiElementContainer ui, string parent, string color, string anchorMin, string anchorMax, string offsetMin, string offsetMax)
@@ -1409,11 +1749,20 @@ namespace Carbon.Plugins
                 }, parent);
             }
 
-            private static void AddIcon(CuiElementContainer ui, string parent, int itemId, string color, string anchorMin, string anchorMax, string offsetMin, string offsetMax)
+            private static void AddIcon(CuiElementContainer ui, string parent, int itemId, string anchorMin, string anchorMax, string offsetMin, string offsetMax)
             {
                 ui.Add(new CuiPanel
                 {
-                    Image = { ItemId = itemId, Color = color },
+                    Image = { ItemId = itemId, Color = "1 1 1 1" },
+                    RectTransform = { AnchorMin = anchorMin, AnchorMax = anchorMax, OffsetMin = offsetMin, OffsetMax = offsetMax }
+                }, parent);
+            }
+
+            private static void AddSprite(CuiElementContainer ui, string parent, string sprite, string color, string anchorMin, string anchorMax, string offsetMin, string offsetMax)
+            {
+                ui.Add(new CuiPanel
+                {
+                    Image = { Sprite = sprite, Color = color },
                     RectTransform = { AnchorMin = anchorMin, AnchorMax = anchorMax, OffsetMin = offsetMin, OffsetMax = offsetMax }
                 }, parent);
             }
@@ -1421,6 +1770,7 @@ namespace Carbon.Plugins
             private static void AddText(CuiElementContainer ui, string parent, string text, int size, string color, TextAnchor align, string font,
                 string anchorMin, string anchorMax, string offsetMin, string offsetMax)
             {
+                if (string.IsNullOrEmpty(text)) return;
                 ui.Add(new CuiLabel
                 {
                     Text = { Text = text, FontSize = size, Color = color, Align = align, Font = font },
@@ -1428,18 +1778,22 @@ namespace Carbon.Plugins
                 }, parent);
             }
 
-            private static void AddButton(CuiElementContainer ui, string parent, string text, int size, string color, string command,
-                string anchorMin, string anchorMax, string offsetMin, string offsetMax)
+            private static void AddButton(CuiElementContainer ui, string parent, string text, int size, string color, string textColor, string command,
+                string anchorMin, string anchorMax, string offsetMin, string offsetMax, int textIndent = 0)
             {
-                ui.Add(new CuiButton
+                var name = ui.Add(new CuiButton
                 {
                     Button = { Color = color, Command = command },
-                    Text = { Text = text, FontSize = size, Color = White, Align = TextAnchor.MiddleCenter, Font = Bold },
-                    RectTransform = { AnchorMin = anchorMin, AnchorMax = anchorMax, OffsetMin = offsetMin, OffsetMax = offsetMax }
+                    RectTransform = { AnchorMin = anchorMin, AnchorMax = anchorMax, OffsetMin = offsetMin, OffsetMax = offsetMax },
+                    Text = { Text = "" }
                 }, parent);
+                AddText(ui, name, text, size, textColor, TextAnchor.MiddleCenter, Bold, "0 0", "1 1", $"{textIndent} 0", "0 0");
             }
 
-            private static string N(float value) => value.ToString("0.##", CultureInfo.InvariantCulture);
+            private static string Rgb(int red, int green, int blue, float alpha = 1f)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.###} {1:0.###} {2:0.###} {3:0.##}", red / 255f, green / 255f, blue / 255f, alpha);
+            }
         }
 
         #endregion
