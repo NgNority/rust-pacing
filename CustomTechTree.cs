@@ -33,6 +33,7 @@ namespace Carbon.Plugins
         private const string UpgradeLootPanel = "workbench_upgrades";
         private const float SessionCheckSeconds = 0.5f;
         private const double ZoomPauseSeconds = 0.2;
+        private const float EscapeStepSeconds = 0.3f;
 
         private const string SoundOpen = "open";
         private const string SoundClose = "close";
@@ -62,6 +63,11 @@ namespace Carbon.Plugins
             public DateTime NextZoom;
             public string Message;
             public bool MessageIsError;
+
+            // See the Escape key region.
+            public bool WatchesEscape;
+            public DateTime EscapeCountsFrom;
+            public Timer EscapeTimer;
 
             // Identifies the offer currently on screen. A confirm click must carry it, and it is spent on first use,
             // so repeated clicks on the same button cannot buy twice.
@@ -743,6 +749,7 @@ namespace Carbon.Plugins
             if (_sessionTimer == null) _sessionTimer = timer.Every(SessionCheckSeconds, CheckSessions);
 
             Draw(session);
+            WatchEscape(session);
             PlaySound(player, SoundOpen);
         }
 
@@ -757,7 +764,16 @@ namespace Carbon.Plugins
         {
             Session session;
             if (player == null || !_sessions.TryGetValue(player.userID, out session)) return null;
-            if (CanUseTree(player, session.Bench, session.Tree)) return session;
+            if (CanUseTree(player, session.Bench, session.Tree))
+            {
+                // The click that sent this command took the focus away from the Escape field.
+                if (!session.WatchesEscape)
+                {
+                    EscapeUi.Focus(player);
+                    WatchEscape(session);
+                }
+                return session;
+            }
             CloseSession(session);
             return null;
         }
@@ -779,9 +795,10 @@ namespace Carbon.Plugins
         private void CloseSession(Session session)
         {
             _sessions.Remove(session.Player.userID);
+            session.EscapeTimer?.Destroy();
             if (session.Player.IsConnected)
             {
-                CuiHelper.DestroyUi(session.Player, TreeUi.Root);
+                CuiHelper.DestroyUi(session.Player, EscapeUi.Window);
                 PlaySound(session.Player, SoundClose);
             }
             if (_sessions.Count > 0 || _sessionTimer == null) return;
@@ -806,6 +823,98 @@ namespace Carbon.Plugins
 
         #endregion
 
+        #region Escape key
+
+        // The game does not tell plugins about the Escape key, but a text field does report when the player stops typing in it.
+        // So the window sits inside an invisible text field that has the focus. Clicking a button also ends the typing, and the
+        // text tells the two apart: Escape puts back the text the field had when it got the focus, and a click does not.
+        // That is why the text is changed shortly after the field gets the focus.
+        // Call it once the field has been given the focus.
+        private void WatchEscape(Session session)
+        {
+            session.WatchesEscape = true;
+            session.EscapeCountsFrom = DateTime.MaxValue;
+            session.EscapeTimer?.Destroy();
+            session.EscapeTimer = timer.Once(EscapeStepSeconds, () =>
+            {
+                if (!IsOpen(session)) return;
+                EscapeUi.ChangeText(session.Player);
+                // A click made before the new text arrives looks like Escape, so give it time to get there.
+                session.EscapeCountsFrom = DateTime.UtcNow.AddSeconds(EscapeStepSeconds);
+            });
+        }
+
+        [ConsoleCommand(EscapeUi.Command)]
+        private void CommandTypingEnded(ConsoleSystem.Arg arg)
+        {
+            var player = arg.Player();
+            Session session;
+            if (player == null || !_sessions.TryGetValue(player.userID, out session)) return;
+
+            // The field gets the focus back with the next command. Doing it now could take the focus from the game's own console.
+            session.WatchesEscape = false;
+            if (arg.GetString(0) == EscapeUi.TextAtFocus && DateTime.UtcNow >= session.EscapeCountsFrom) CloseSession(session);
+        }
+
+        private static class EscapeUi
+        {
+            // The outermost element of the whole window. Destroying it removes everything.
+            public const string Window = "CustomTechTree.window";
+            public const string Field = "CustomTechTree.escape";
+            public const string Command = "ctt.typingended";
+            public const string TextAtFocus = "esc";
+            private const string TextAfterwards = "-";
+
+            public static void AddWindow(CuiElementContainer ui)
+            {
+                ui.Add(new CuiElement
+                {
+                    Name = Window,
+                    Parent = "Overlay",
+                    DestroyUi = Window,
+                    Components = { new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "1 1" } }
+                });
+                ui.Add(new CuiElement
+                {
+                    Name = Field,
+                    Parent = Window,
+                    Components =
+                    {
+                        new CuiInputFieldComponent
+                        {
+                            Text = TextAtFocus,
+                            Command = Command,
+                            Color = "0 0 0 0",
+                            FontSize = 1,
+                            CharsLimit = TextAtFocus.Length,
+                            Autofocus = true
+                        },
+                        new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "1 1" }
+                    }
+                });
+            }
+
+            public static void Focus(BasePlayer player) => Update(player, TextAtFocus, true);
+
+            public static void ChangeText(BasePlayer player) => Update(player, TextAfterwards, false);
+
+            // Leaves out everything that should stay as it is.
+            private static void Update(BasePlayer player, string text, bool focus)
+            {
+                CuiHelper.AddUi(player, new CuiElementContainer
+                {
+                    new CuiElement
+                    {
+                        Name = Field,
+                        Update = true,
+                        Components = { new CuiInputFieldComponent { Text = text, Autofocus = focus } }
+                    }
+                });
+            }
+        }
+
+        #endregion
+
         #region Drawing
 
         private void Draw(Session session)
@@ -814,6 +923,7 @@ namespace Carbon.Plugins
             var plan = PlanRoutes(player, session.Bench, session.Tree);
 
             var ui = new CuiElementContainer();
+            EscapeUi.AddWindow(ui);
             TreeUi.AddFrame(ui, Msg(player, "Tab." + GetTreeKey(session.Bench, session.Tree)), Msg(player, "Zoom"),
                 HasUpgradeSlots(session.Bench) ? Msg(player, "Upgrades") : null);
             AddTree(ui, session, plan);
@@ -1408,7 +1518,7 @@ namespace Carbon.Plugins
                     RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1" },
                     CursorEnabled = true,
                     KeyboardEnabled = true
-                }, "Overlay", Root, Root);
+                }, EscapeUi.Field, Root, Root);
 
                 AddPanel(ui, Root, Bar, "0 1", "1 1", $"0 -{HeaderHeight}", $"-{DetailsWidth} 0");
                 AddPanel(ui, Root, Green, "0 1", "0 1", $"0 -{HeaderHeight}", "112 0");
