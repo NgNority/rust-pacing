@@ -63,6 +63,8 @@ The names are item short names, as used by the `inventory.give` command. The con
 - **Look.** Colours, sizes and spacing were measured from screenshots of the vanilla window. Unlike vanilla, each box also shows the name and price. At the three smallest zoom levels only the price fits.
 - **Zoom.** Use the - and + buttons at the top. The view then centres on the selected item, and your zoom level is remembered until the plugin reloads. The mouse wheel scrolls, because the game gives plugins no way to zoom with it.
 - **Sounds.** The vanilla open and close sounds exist only inside the player's game, so the plugin plays similar effects.
+- **Keyboard.** While the window is open, the game ignores the walking, inventory, map and other game keys, including push-to-talk.
+- **Esc.** Closes the window. The game has no official way for a plugin to react to Esc, so this uses an invisible text field that has the focus. It needs about half a second after the window opens and after each click. If you click something that is not one of the window's active buttons, such as a scrollbar, Esc works again after the next click on an item. Whether the game also opens its pause menu is not known yet.
 - **Total cost.** Selecting a locked item shows the cheapest route to it and unlocks everything on that route together.
 - **Salvage upgrade.** Works as in the game: each blueprint has a chance not to be used up.
 - **Prototype upgrade.** Works as in the game: it skips the items before the chosen one, and the blueprints are used even if the attempt fails.
@@ -107,7 +109,9 @@ Do this on a test server or outside busy hours. To give yourself fragments, run 
 
 - [ ] Opening, closing and unlocking each make a sound.
 - [ ] While the window is open, the walking, inventory and map keys do nothing. They work again after closing.
-- [ ] Press Esc with the window open, and note exactly what happens.
+- [ ] Open the window, wait a second and press Esc. Note whether the window closes and whether the pause menu opens.
+- [ ] Do the same after selecting an item, after dragging the tree, and after zooming.
+- [ ] Clicking items, dragging and zooming never close the window by themselves.
 - [ ] As an admin, run `ctt.probe` in the F1 console and open the vanilla Workbench 2 tree. Note whether a green box appears on top of it, whether its button writes a line in chat, and whether Esc closes the tree. Run `ctt.probe` again to remove it.
 
 **Buying**
