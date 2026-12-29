@@ -2,7 +2,7 @@
 
 A Carbon plugin for Rust that sets the prices of tech tree unlocks. Players use the game's own tech tree window, so zoom, Esc, sounds and looks work as standard. Players install nothing.
 
-**This is a trial, version 0.4.0.** It has been compiled against Carbon's library and a Rust build from 31 October 2026, and its price rules have been tested outside the game. It has not yet run on a real server.
+**This is a trial, version 0.4.1.** Version 0.4.0 has run on a real server: bench prices, item prices, zoom, scrolling and Esc worked. Version 0.4.1 only changes which items the price box lists, and has been tested outside the game.
 
 It covers Workbench 1, 2, 3 and the Engineering Workbench. Versions up to 0.2.0 drew their own window instead.
 
@@ -17,6 +17,7 @@ To remove the plugin, delete the file. Prices go back to normal, and unlocked bl
 ## How prices work
 
 - **Price per bench.** The game's window shows this price for every item, and unlocking works as standard.
+- **Raising every price.** The game's own price is 1 for every item, so a bench price is also a multiplier. For ×3 everywhere, set all four bench prices to 3. Items with a price of their own keep it.
 - **Price per item.** The game's window can't show these. They are listed in a small box on the left of the tree. When a player presses Unlock and the real total differs from the one in the window, nothing is charged yet. A panel shows the real price and asks for confirmation.
 
 ## Config
@@ -32,7 +33,7 @@ The file is `carbon/configs/CustomTechTree.json`. After a change, run `c.reload 
     "engineering": 2
   },
   "Price overrides (item short name: price)": {
-    "crossbow": 4,
+    "pistol.semiauto": 4,
     "hazmatsuit": 6
   },
   "Hidden items (item short names)": [
@@ -44,7 +45,7 @@ The file is `carbon/configs/CustomTechTree.json`. After a change, run `c.reload 
 | Setting | What it does |
 |---|---|
 | Default price per tree | Price of every item that has no price of its own. The lowest is 1. |
-| Price overrides | Price of one item. `0` makes it free. |
+| Price overrides | Price of one item. `0` makes it free. The item must be in a tech tree. The crossbow, for example, is not. If an item isn't, the console says so when the plugin loads. |
 | Hidden items | Items that cannot be unlocked. They stay visible in the window. Players don't pay for them on the way to other items. |
 
 ## Good to know

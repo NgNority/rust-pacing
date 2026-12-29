@@ -18,7 +18,7 @@ namespace Carbon.Plugins
     // before that, so multiplying by the configured price sets the price, both on screen and at checkout.
     // That gives one price per bench. When an unlock really costs something else, because an item on the way has a price of its
     // own, the plugin stops it and asks the player to confirm the real price first.
-    [Info("Custom Tech Tree", "Nority", "0.4.0")]
+    [Info("Custom Tech Tree", "Nority", "0.4.1")]
     [Description("Sets the prices of tech tree unlocks and shows them in the game's own tech tree window.")]
     public class CustomTechTree : CarbonPlugin
     {
@@ -32,6 +32,7 @@ namespace Carbon.Plugins
         private const float ConfirmSeconds = 30f;
 
         private readonly Dictionary<ulong, Offer> _offers = new Dictionary<ulong, Offer>();
+        private readonly List<Workbench> _benchPrefabs = new List<Workbench>();
         private int _lastOfferId;
         private Timer _offerTimer;
 
@@ -104,6 +105,7 @@ namespace Carbon.Plugins
 
         private void WarnAboutConfig()
         {
+            var treeItems = GetTreeItems();
             foreach (var pair in _config.Prices)
             {
                 if (!BenchKeys.Contains(pair.Key)) PrintWarning($"Config: there is no bench called \"{pair.Key}\".");
@@ -111,8 +113,9 @@ namespace Carbon.Plugins
             }
             foreach (var name in _config.PriceOverrides.Keys.Concat(_config.HiddenItems))
             {
-                if (ItemManager.FindItemDefinition(name) == null)
-                    PrintWarning($"Config: there is no item with the short name \"{name}\".");
+                var item = ItemManager.FindItemDefinition(name);
+                if (item == null) PrintWarning($"Config: there is no item with the short name \"{name}\".");
+                else if (!treeItems.Contains(item)) PrintWarning($"Config: \"{name}\" is not in any tech tree, so its setting does nothing.");
             }
             foreach (var pair in _config.PriceOverrides)
             {
@@ -155,6 +158,25 @@ namespace Carbon.Plugins
             {
                 if (_active != null) __result *= _active.GetPrice(__instance);
             }
+        }
+
+        private void FindBenchPrefabs()
+        {
+            foreach (var definition in ItemManager.itemList)
+            {
+                var deployable = definition.GetComponent<ItemModDeployable>();
+                if (deployable == null || deployable.entityPrefab == null || !deployable.entityPrefab.isValid) continue;
+                var prefab = deployable.entityPrefab.Get();
+                var bench = prefab == null ? null : prefab.GetComponent<Workbench>();
+                if (bench != null && bench.techTrees != null) _benchPrefabs.Add(bench);
+            }
+        }
+
+        // Everything the tech trees offer in the current game mode.
+        private HashSet<ItemDefinition> GetTreeItems()
+        {
+            return new HashSet<ItemDefinition>(_benchPrefabs.SelectMany(b => b.GetTechTrees()).SelectMany(t => t.nodes)
+                .Where(n => n.itemDef != null).Select(n => n.itemDef));
         }
 
         // A player's game asks for the price when it needs it. This also updates windows that are open right now.
@@ -532,9 +554,10 @@ namespace Carbon.Plugins
 
         private List<KeyValuePair<ItemDefinition, int>> GetPriceList()
         {
+            var treeItems = GetTreeItems();
             return _config.PriceOverrides
                 .Select(pair => new KeyValuePair<ItemDefinition, int>(ItemManager.FindItemDefinition(pair.Key), Mathf.Max(0, pair.Value)))
-                .Where(pair => pair.Key != null && !IsHidden(pair.Key) && pair.Key.IsAllowed(EraRestriction.Craft))
+                .Where(pair => pair.Key != null && treeItems.Contains(pair.Key) && !IsHidden(pair.Key) && pair.Key.IsAllowed(EraRestriction.Craft))
                 .OrderBy(pair => pair.Key.displayName.english)
                 .ToList();
         }
@@ -615,6 +638,7 @@ namespace Carbon.Plugins
         private void OnServerInitialized()
         {
             Unsubscribe(nameof(OnPlayerInput));
+            FindBenchPrefabs();
             WarnAboutConfig();
             _active = this;
             SendPricesToPlayers();
