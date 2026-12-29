@@ -2,7 +2,7 @@
 
 A Carbon plugin for Rust that sets the prices of tech tree unlocks. Players use the game's own tech tree window, so zoom, Esc, sounds and looks work as standard. Players install nothing.
 
-**This is a trial, version 0.4.1.** Version 0.4.0 has run on a real server: bench prices, item prices, zoom, scrolling and Esc worked. Version 0.4.1 only changes which items the price box lists, and has been tested outside the game.
+**Version 0.4.1.** Version 0.4.0 was tested on a real server: bench prices, item prices, zoom, scrolling and Esc worked. Version 0.4.1 changes only which items the price box lists and which config warnings appear. That change has been tested outside the game, but not yet on a server.
 
 It covers Workbench 1, 2, 3 and the Engineering Workbench. Versions up to 0.2.0 drew their own window instead.
 
